@@ -396,28 +396,65 @@
     else if (view === "quiz") reset();
   }
 
-  /* ───────── 효과음 (Web Audio로 직접 합성) ───────── */
-  let audio, master, noiseBuf;
+  /* ───────── 효과음 (Web Audio로 직접 합성) ─────────
+     소리는 시작 버튼을 누를 때 미리 한 번 녹음(OfflineAudioContext)해 두고 그 녹음을 재생합니다.
+     폭죽·박수처럼 소리 조각이 많아도 기기 성능 때문에 끊기지 않습니다. */
+  let audio, master, ac, out, noiseBuf;
+  const rendered = {};
+  const LENGTH = {right:1.5, wrong:.9, finish:5.8};
+
   function initAudio() {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
     if (!audio) {
       audio = new Ctx();
-      const comp = audio.createDynamicsCompressor();
-      comp.threshold.value = -14; comp.knee.value = 8; comp.ratio.value = 4;
-      comp.attack.value = .003; comp.release.value = .2;
       master = audio.createGain();
       master.gain.value = muted ? 0 : 1;
-      master.connect(comp); comp.connect(audio.destination);
-      noiseBuf = audio.createBuffer(1, audio.sampleRate * 2, audio.sampleRate);
-      const d = noiseBuf.getChannelData(0);
-      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      master.connect(audio.destination);
+      prerender();
     }
     if (audio.state === "suspended") audio.resume().catch(() => {});
   }
 
+  // 소리를 만들 곳(ctx)을 정하고, 압축기를 거쳐 dest로 내보냅니다.
+  function build(ctx, dest, kind, t) {
+    ac = ctx;
+    noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -12; comp.knee.value = 10; comp.ratio.value = 3;
+    comp.attack.value = .005; comp.release.value = .25;
+    comp.connect(dest);
+    out = comp;
+    sfx[kind](t);
+  }
+
+  function prerender() {
+    const Off = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!Off) return;
+    for (const kind of Object.keys(sfx)) {
+      try {
+        const sr = audio.sampleRate;
+        const off = new Off(2, Math.ceil(sr * LENGTH[kind]), sr);
+        build(off, off.destination, kind, .01);
+        off.oncomplete = e => { rendered[kind] = e.renderedBuffer; };
+        const p = off.startRendering();
+        if (p && p.then) p.then(buf => { rendered[kind] = buf; }).catch(() => {});
+      } catch (e) {}
+    }
+  }
+
+  function route(node, pan) {
+    if (pan && ac.createStereoPanner) {
+      const p = ac.createStereoPanner();
+      p.pan.value = pan;
+      node.connect(p); p.connect(out);
+    } else node.connect(out);
+  }
+
   function tone(freq, t, dur, o = {}) {
-    const osc = audio.createOscillator(), g = audio.createGain();
+    const osc = ac.createOscillator(), g = ac.createGain();
     osc.type = o.type || "sine";
     osc.frequency.setValueAtTime(freq, t);
     if (o.to) osc.frequency.exponentialRampToValueAtTime(o.to, t + (o.slide || dur));
@@ -427,16 +464,17 @@
     g.gain.exponentialRampToValueAtTime(vol, t + atk);
     if (o.hold) g.gain.setValueAtTime(vol, t + o.hold);
     g.gain.exponentialRampToValueAtTime(.0001, t + dur);
-    let out = g;
     osc.connect(g);
-    if (o.lp) { const f = audio.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = o.lp; g.connect(f); out = f; }
-    out.connect(master);
+    let last = g;
+    if (o.lp) { const f = ac.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = o.lp; g.connect(f); last = f; }
+    route(last, o.pan);
     osc.start(t); osc.stop(t + dur + .05);
   }
 
   function noise(t, dur, o = {}) {
-    const src = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+    const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
     src.buffer = noiseBuf;
+    src.loop = true;
     f.type = o.filter || "bandpass";
     f.frequency.setValueAtTime(o.freq || 1500, t);
     if (o.to) f.frequency.exponentialRampToValueAtTime(o.to, t + dur);
@@ -444,9 +482,12 @@
     const vol = o.vol != null ? o.vol : .3;
     g.gain.setValueAtTime(.0001, t);
     g.gain.exponentialRampToValueAtTime(vol, t + (o.attack != null ? o.attack : .003));
+    if (o.hold) g.gain.setValueAtTime(vol, t + o.hold);
     g.gain.exponentialRampToValueAtTime(.0001, t + dur);
-    src.connect(f); f.connect(g); g.connect(master);
-    src.start(t, Math.random() * 1.5, dur + .05);
+    src.connect(f); f.connect(g);
+    route(g, o.pan);
+    src.start(t, Math.random() * 1.9);
+    src.stop(t + dur + .05);
   }
 
   const sfx = {
@@ -472,36 +513,53 @@
     },
     // 마지막: 폭죽 "펑!펑!" + 팡파르 + 박수갈채
     finish(t) {
-      for (const s of [0, .16]) {
-        tone(140, t + s, .35, {to:38, vol:1});
-        noise(t + s, .3, {filter:"lowpass", freq:2400, to:300, vol:.9});
-        noise(t + s + .02, .5, {filter:"highpass", freq:5000, vol:.12});
-      }
-      const brass = (f, s, d, v = .16) => {
-        tone(f, t + s, d, {type:"sawtooth", vol:v, attack:.02, hold:d * .7, lp:2600});
-        tone(f, t + s, d, {type:"sawtooth", vol:v * .7, attack:.02, hold:d * .7, lp:2600, detune:9});
+      [[0, -.5], [.16, .5]].forEach(([s, pan]) => {
+        tone(140, t + s, .35, {to:38, vol:.9, pan});
+        noise(t + s, .3, {filter:"lowpass", freq:2400, to:300, vol:.8, pan});
+        noise(t + s + .02, .5, {filter:"highpass", freq:5000, vol:.12, pan});
+      });
+      const brass = (f, s, d, v = .15) => {
+        tone(f, t + s, d, {type:"sawtooth", vol:v, attack:.02, hold:d * .7, lp:2600, pan:-.15});
+        tone(f, t + s, d, {type:"sawtooth", vol:v * .7, attack:.02, hold:d * .7, lp:2600, detune:9, pan:.15});
       };
       brass(392, .35, .16); brass(392, .53, .16); brass(392, .71, .16);
-      [523, 659, 784].forEach(f => brass(f, .9, 1.2, .13));
-      brass(1047, .9, 1.2, .07);
-      tone(70, t + .9, .7, {to:40, vol:.7});
-      applause(t + .55, 4.2);
+      [523, 659, 784].forEach(f => brass(f, .9, 1.3, .12));
+      brass(1047, .9, 1.3, .06);
+      tone(70, t + .9, .7, {to:40, vol:.6});
+      applause(t + .5, 4.6);
     }
   };
 
+  // 박수갈채: 여러 사람(14명)이 각자 박자로 치는 박수가 겹쳐 부드럽게 이어집니다.
   function applause(t, dur) {
-    const env = x => Math.min(1, x / .5) * Math.max(0, Math.min(1, (dur - x) / 1.8));
-    noise(t, dur, {freq:1800, q:.5, vol:.05, attack:.6});
-    for (let i = 0; i < 360; i++) {
-      const x = Math.random() * dur, e = env(x);
-      if (e <= .02) continue;
-      noise(t + x, .025 + Math.random() * .03, {freq:900 + Math.random() * 1900, q:1.4, vol:(.12 + Math.random() * .22) * e, attack:.002});
+    const env = x => Math.min(1, x / .4) * Math.max(0, Math.min(1, (dur - x) / 1.8));
+    noise(t, dur, {freq:1700, q:.6, vol:.16, attack:.4, hold:dur - 1.8});
+    noise(t, dur, {freq:3200, q:.8, vol:.07, attack:.4, hold:dur - 1.8});
+    for (let c = 0; c < 14; c++) {
+      const base = 1000 + Math.random() * 1400, pan = Math.random() * 1.6 - .8;
+      const period = 1 / (3.4 + Math.random() * 1.8);
+      let x = Math.random() * period;
+      while (x < dur) {
+        const e = env(x);
+        if (e > .03) noise(t + x, .07 + Math.random() * .05,
+          {freq:base * (.9 + Math.random() * .2), q:1.1, vol:(.26 + Math.random() * .2) * e, attack:.0015, pan});
+        x += period * (.85 + Math.random() * .3);
+      }
     }
   }
 
   function play(kind) {
     if (muted) return;
-    try { initAudio(); if (audio) sfx[kind](audio.currentTime + .03); } catch (e) {}
+    try {
+      initAudio();
+      if (!audio) return;
+      if (rendered[kind]) {
+        const src = audio.createBufferSource();
+        src.buffer = rendered[kind];
+        src.connect(master);
+        src.start(audio.currentTime + .01);
+      } else build(audio, master, kind, audio.currentTime + .03);
+    } catch (e) {}
   }
 
   /* ───────── 색종이 폭죽 ───────── */
